@@ -107,7 +107,7 @@
     .bar .name{width:120px}
   }
   @media print{
-    header.top,footer,.banner,.noprint{display:none !important}
+    header.top,footer,.banner,.tabs,.noprint{display:none !important}
     body{background:#fff}
   }
 </style>
@@ -417,6 +417,7 @@ function applyContent(c){
 }
 const ADMINS = (window.ADMIN_EMAILS||[]).map(e=>String(e).trim().toLowerCase()).filter(Boolean);
 const isAdminEmail = e => !!e && ADMINS.includes(String(e).toLowerCase());
+const hasAdminAccess = u => !!u && isAdminEmail(u.email) && (!USE_FB || u.emailVerified===true);
 
 /* =========================================================
    2. ДЕРЕКТЕР ҚАБАТЫ (Firebase немесе демо)
@@ -434,23 +435,41 @@ if (USE_FB) {
   const auth = fbAuth.getAuth(app);
   const db = fs.getFirestore(app);
   DB = {
-    onAuth(cb){ fbAuth.onAuthStateChanged(auth, u => cb(u ? {uid:u.uid, email:u.email} : null)); },
+    onAuth(cb){ fbAuth.onAuthStateChanged(auth, u => cb(u ? {uid:u.uid, email:u.email, emailVerified:u.emailVerified} : null)); },
+    async verifyAdminEmail(){ if(!auth.currentUser) throw new Error("Not signed in"); await fbAuth.sendEmailVerification(auth.currentUser); },
+    async refreshAdminEmail(){ const u=auth.currentUser; if(!u) return false; await fbAuth.reload(u); await fbAuth.getIdToken(u,true); return u.emailVerified; },
     async signUp(email, pass, profile){
       const c = await fbAuth.createUserWithEmailAndPassword(auth, email, pass);
-      await fs.setDoc(fs.doc(db,"users",c.user.uid), {...profile, email, progress:{}, createdAt: fs.serverTimestamp()});
+      await fs.setDoc(fs.doc(db,"users",c.user.uid), {...profile, email:c.user.email, progress:{}, createdAt: fs.serverTimestamp()});
     },
     signIn:(e,p)=>fbAuth.signInWithEmailAndPassword(auth,e,p),
     signOut:()=>fbAuth.signOut(auth),
     reset:(e)=>fbAuth.sendPasswordResetEmail(auth,e),
     async getProfile(uid){ const s = await fs.getDoc(fs.doc(db,"users",uid)); return s.exists()? s.data(): null; },
     async setProgress(uid, key){ await fs.setDoc(fs.doc(db,"users",uid), {progress:{[key]:true}}, {merge:true}); },
-    async saveResult(r){ await fs.addDoc(fs.collection(db,"results"), {...r, createdAt: Date.now()}); },
+    async saveResult(r){ await fs.addDoc(fs.collection(db,"results"), {...r, createdAt: fs.serverTimestamp()}); },
     async myResults(uid){ const q = fs.query(fs.collection(db,"results"), fs.where("uid","==",uid)); const s = await fs.getDocs(q); return s.docs.map(d=>d.data()); },
     async classResults(code){ const q = fs.query(fs.collection(db,"results"), fs.where("classCode","==",code)); const s = await fs.getDocs(q); return s.docs.map(d=>d.data()); },
     async allUsers(){ const s = await fs.getDocs(fs.collection(db,"users")); return s.docs.map(d=>({uid:d.id, ...d.data()})); },
     async allResults(){ const s = await fs.getDocs(fs.collection(db,"results")); return s.docs.map(d=>({id:d.id, ...d.data()})); },
     async updateUser(uid, data){ await fs.setDoc(fs.doc(db,"users",uid), data, {merge:true}); },
     async deleteResult(id){ await fs.deleteDoc(fs.doc(db,"results",id)); },
+    async saveSynthetic(d){
+      if(!hasAdminAccess(state.user))throw Error("Admin only");
+      const data=JSON.stringify(d), chunks=data.match(/[\s\S]{1,50000}/g)||[];
+      if(chunks.length>30)throw Error("Demo dataset too large");
+      const batch=fs.writeBatch(db);
+      chunks.forEach((part,i)=>batch.set(fs.doc(db,"syntheticReports","part_"+i),{part,synthetic:true}));
+      batch.set(fs.doc(db,"syntheticReports","manifest"),{count:chunks.length,synthetic:true,updatedAt:fs.serverTimestamp()});
+      await batch.commit();
+    },
+    async loadSynthetic(){
+      if(!hasAdminAccess(state.user))throw Error("Admin only");
+      const m=await fs.getDoc(fs.doc(db,"syntheticReports","manifest"));if(!m.exists())return null;
+      const n=m.data().count;if(!Number.isInteger(n)||n<1||n>30)throw Error("Invalid demo manifest");
+      const parts=await Promise.all(Array.from({length:n},(_,i)=>fs.getDoc(fs.doc(db,"syntheticReports","part_"+i))));
+      return JSON.parse(parts.map(x=>{if(!x.exists()||x.data().synthetic!==true)throw Error("Missing demo part");return x.data().part;}).join(""));
+    },
     async loadContent(){ const s = await fs.getDoc(fs.doc(db,"site","content")); return s.exists() ? JSON.parse(s.data().json) : null; },
     async saveContent(c){ await fs.setDoc(fs.doc(db,"site","content"), {json: JSON.stringify(c), updatedAt: Date.now()}); }
   };
@@ -466,7 +485,7 @@ if (USE_FB) {
       if (Object.values(users).some(u=>u.email===email)) throw {code:"auth/email-already-in-use"};
       if (pass.length<6) throw {code:"auth/weak-password"};
       const uid = "u"+Date.now();
-      users[uid] = {...profile, email, pass, progress:{}};
+      users[uid] = {...profile, email, pass, progress:{}, createdAt:Date.now()};
       L.set("users",users); L.set("session",{uid,email}); listener(cur());
     },
     async signIn(email, pass){
@@ -486,6 +505,8 @@ if (USE_FB) {
     async allResults(){ return (L.get("results")||[]).map((r,i)=>({id:String(r.createdAt)+"_"+i, ...r})); },
     async updateUser(uid, data){ const u=L.get("users"); u[uid] = {...u[uid], ...data}; L.set("users",u); },
     async deleteResult(id){ const a=L.get("results")||[]; L.set("results", a.filter((r,i)=>String(r.createdAt)+"_"+i!==id)); },
+    async saveSynthetic(d){if(!hasAdminAccess(state.user))throw Error("Admin only");L.set("synthetic_report",d);},
+    async loadSynthetic(){if(!hasAdminAccess(state.user))throw Error("Admin only");return L.get("synthetic_report");},
     async loadContent(){ return L.get("content"); },
     async saveContent(c){ L.set("content", c); }
   };
@@ -497,7 +518,26 @@ if (USE_FB) {
 const $app = document.getElementById("app");
 const $nav = document.getElementById("nav");
 const esc = s => String(s??"").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmtDate = t => t ? new Date(t).toLocaleDateString("kk-KZ") : "";
+const REPORT_TZ = "Asia/Almaty";
+function dateMs(t){
+  if (t == null) return NaN;
+  if (typeof t.toMillis === "function") return t.toMillis();
+  if (typeof t.seconds === "number") return t.seconds*1000 + (t.nanoseconds||0)/1e6;
+  if (typeof t === "number") return Number.isFinite(t) ? t : NaN;
+  return Date.parse(t);
+}
+const dayFormat = new Intl.DateTimeFormat("en-CA", {timeZone:REPORT_TZ,year:"numeric",month:"2-digit",day:"2-digit"});
+function dayKey(t){
+  const ms=dateMs(t); if(!Number.isFinite(ms)) return "";
+  const parts=Object.fromEntries(dayFormat.formatToParts(ms).map(p=>[p.type,p.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+const fmtDate = t => { const ms=dateMs(t); return Number.isFinite(ms) ? new Date(ms).toLocaleDateString("kk-KZ",{timeZone:REPORT_TZ}) : ""; };
+const dateSort = (a,b)=>(dateMs(b.createdAt)||0)-(dateMs(a.createdAt)||0);
+const validDay = d => /^\d{4}-\d{2}-\d{2}$/.test(d) && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0,10)===d;
+const dayNumber = d=>Date.parse(d)/864e5;
+const dayFromNumber = n=>new Date(n*864e5).toISOString().slice(0,10);
+const inPeriod = (r,from,to) => { const d=dayKey(r.createdAt); return (!from&&!to)|| (!!d&&(!from||d>=from)&&(!to||d<=to)); };
 const ERR = {
   "auth/email-already-in-use":"Бұл email бұрын тіркелген. «Кіру» бетін қолданыңыз.",
   "auth/invalid-email":"Email дұрыс емес.",
@@ -542,7 +582,7 @@ function renderNav(){
   if (state.user && state.profile){
     const r = ROLES[state.profile.role];
     $nav.innerHTML = `<span class="muted" style="font-size:14px">${r.icon} ${esc(state.profile.name)}</span>
-      ${state.profile.role==="admin" ? `<a class="btn small" data-go="admin">🛠️ Әкімші панелі</a>` : ""}
+      ${hasAdminAccess(state.user) ? `<a class="btn small" data-go="admin">🛠️ Әкімші панелі</a>` : ""}
       <a class="btn ghost small" data-go="dash">Жеке кабинет</a>
       <button class="btn ghost small" id="logout">Шығу</button>`;
     document.getElementById("logout").onclick = async()=>{ await DB.signOut(); go("home"); };
@@ -572,7 +612,7 @@ function render(){
     case "diagnostic": return viewDiagnostic();
     case "classres": return viewClassResults();
     case "results": return viewMyResults();
-    case "admin": return state.profile.role==="admin" ? viewAdmin(arg) : go("dash");
+    case "admin": return hasAdminAccess(state.user) ? viewAdmin(arg) : go("dash");
     default: return viewHome();
   }
 }
@@ -676,7 +716,7 @@ function viewRegister(){
       classCode: role==="teacher" ? genCode() : (f.get("classCode")||"").trim().toUpperCase()
     };
     const btn = form.querySelector("button"); btn.disabled = true;
-    try{ await DB.signUp(f.get("email").trim(), f.get("pass"), profile); state.profile = isAdminEmail(f.get("email").trim()) ? {...profile, role:"admin"} : profile; go("dash"); render(); }
+    try{ await DB.signUp(f.get("email").trim(), f.get("pass"), profile); state.profile = hasAdminAccess(state.user) ? {...profile, role:"admin"} : profile; go("dash"); render(); }
     catch(err){ document.getElementById("msg").innerHTML = `<div class="err">${errText(err)}</div>`; btn.disabled=false; }
   };
 }
@@ -688,7 +728,8 @@ function itemCard(go_, arg, tagTxt, title, desc, done){
 }
 
 async function viewDash(){
-  if (state.profile.role==="admin") return viewAdmin();
+  if (hasAdminAccess(state.user)) return viewAdmin();
+  if (USE_FB && isAdminEmail(state.user?.email)) return viewAdminVerification();
   const p = state.profile, role = p.role, prog = p.progress||{};
   const results = await DB.myResults(state.user.uid).catch(()=>[]);
   const doneSet = new Set(results.map(r=>r.itemId));
@@ -991,7 +1032,8 @@ async function viewClassResults(){
   let rows = [];
   try{ rows = await DB.classResults(state.profile.classCode); }
   catch(err){ $app.innerHTML = `<a class="btn ghost small back" data-go="dash">← Артқа</a><div class="err">${errText(err)}</div>`; return; }
-  rows.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
+  rows.sort(dateSort);
+  const codes=await participantCodes(rows);
   const surveys = rows.filter(r=>r.itemId==="s_student");
   const latest = {}; surveys.forEach(r=>{ if(!latest[r.uid]) latest[r.uid]=r; });
   const L = Object.values(latest);
@@ -1015,13 +1057,13 @@ async function viewClassResults(){
       ${Object.entries(compAvg).map(([c,v])=>`<div class="bar"><div class="name">${esc(SURVEYS.s_student.components[c])}</div><div class="progress"><i style="width:${v.s/v.m*100}%"></i></div><b>${Math.round(v.s/v.m*100)}%</b></div>`).join("")}</div>
   </div>`:`<div class="box">Әзірге диагностика нәтижелері жоқ. Оқушыларға сынып кодын беріңіз: <b>${esc(state.profile.classCode)}</b></div>`}
   <h3 style="margin-top:24px">Барлық нәтижелер</h3>
-  <div class="tablewrap"><table><thead><tr><th>Күні</th><th>Аты-жөні</th><th>Рөлі</th><th>Тапсырма</th><th>Балл</th><th>Деңгей</th></tr></thead><tbody>
-  ${rows.map(r=>`<tr><td>${fmtDate(r.createdAt)}</td><td>${esc(r.name)}</td><td>${esc(ROLES[r.role]?.name||r.role)}</td><td>${esc(itemTitle(r.itemId))}</td><td>${r.score}/${r.max}</td><td class="lvl ${r.level}">${LVL[r.level]||""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">Нәтиже жоқ</td></tr>`}
+  <div class="tablewrap"><table><thead><tr><th>Күні</th><th>Қатысушы коды</th><th>Рөлі</th><th>Тапсырма</th><th>Балл</th><th>Деңгей</th></tr></thead><tbody>
+  ${rows.map(r=>`<tr><td>${fmtDate(r.createdAt)}</td><td>${esc(codes.get(r.uid)||"—")}</td><td>${esc(ROLES[r.role]?.name||r.role)}</td><td>${esc(itemTitle(r.itemId))}</td><td>${esc(r.score)}/${esc(r.max)}</td><td class="lvl ${esc(r.level)}">${LVL[r.level]||""}</td></tr>`).join("") || `<tr><td colspan="6" class="muted">Нәтиже жоқ</td></tr>`}
   </tbody></table></div>`;
   document.getElementById("csv").onclick = ()=>{
-    const head = ["Күні","Аты-жөні","Рөлі","Тапсырма","Балл","Макс","Деңгей","Когнитивтік","Мотивациялық","Әрекеттік"];
-    const q = v => `"${String(v??"").replace(/"/g,'""')}"`;
-    const lines = [head.map(q).join(";")].concat(rows.map(r=>[fmtDate(r.createdAt), r.name, ROLES[r.role]?.name, itemTitle(r.itemId), r.score, r.max, LVL[r.level]||"",
+    const head = ["Күні","Қатысушы коды","Рөлі","Тапсырма","Балл","Макс","Деңгей","Когнитивтік","Мотивациялық","Әрекеттік"];
+    const q = v => {let str=String(v??"");if(typeof v!=="number"&&/^[=+@\-\t\r]/.test(str))str="'"+str;return `"${str.replace(/"/g,'""')}"`;};
+    const lines = [head.map(q).join(";")].concat(rows.map(r=>[fmtDate(r.createdAt), codes.get(r.uid)||"—", ROLES[r.role]?.name, itemTitle(r.itemId), r.score, r.max, LVL[r.level]||"",
       r.components?.cog?.score??"", r.components?.mot?.score??"", r.components?.act?.score??""].map(q).join(";")));
     const blob = new Blob(["\ufeff"+lines.join("\n")], {type:"text/csv;charset=utf-8"});
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `natizheler_${state.profile.classCode}.csv`; a.click();
@@ -1033,12 +1075,12 @@ async function viewMyResults(){
   $app.innerHTML = `<div class="loader">Жүктелуде...</div>`;
   let rows = [];
   try{ rows = await DB.myResults(state.user.uid); }catch(err){ $app.innerHTML = `<div class="err">${errText(err)}</div>`; return; }
-  rows.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
+  rows.sort(dateSort);
   $app.innerHTML = `
   <a class="btn ghost small back" data-go="dash">← Артқа</a>
   <h2 style="margin-top:0">Менің нәтижелерім</h2>
   <div class="tablewrap"><table><thead><tr><th>Күні</th><th>Тапсырма</th><th>Балл</th><th>Деңгей</th></tr></thead><tbody>
-  ${rows.map(r=>`<tr><td>${fmtDate(r.createdAt)}</td><td>${esc(itemTitle(r.itemId))}</td><td>${r.score}/${r.max}</td><td class="lvl ${r.level}">${LVL[r.level]||""}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">Әзірге нәтиже жоқ. Сауалнамадан бастаңыз!</td></tr>`}
+  ${rows.map(r=>`<tr><td>${fmtDate(r.createdAt)}</td><td>${esc(itemTitle(r.itemId))}</td><td>${esc(r.score)}/${esc(r.max)}</td><td class="lvl ${esc(r.level)}">${LVL[r.level]||""}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">Әзірге нәтиже жоқ. Сауалнамадан бастаңыз!</td></tr>`}
   </tbody></table></div>`;
 }
 
@@ -1046,10 +1088,95 @@ async function viewMyResults(){
 /* =========================================================
    5б. ӘКІМШІ ПАНЕЛІ (АДМИН)
    ========================================================= */
-const ADMIN_TABS = [["stats","📊 Статистика"],["users","👥 Пайдаланушылар"],["results","📋 Нәтижелер"],["content","✏️ Мазмұнды өңдеу"]];
+const ADMIN_TABS = [["stats","📊 Нақты статистика"],["results","📋 Кодталған есеп"],["users","🔒 Жеке профильдер"],["synthetic","🧪 Демо есеп"],["syntheticUsers","🔒 Демо профильдер"],["content","✏️ Мазмұнды өңдеу"]];
+let reportPeriod = {from:"",to:""};
+function viewAdminVerification(){
+  $app.innerHTML = `<div class="card"><h2>Әкімші email-ін растау</h2><p>Әкімші панелін ашу үшін email мекенжайын растаңыз.</p><div id="vmsg" aria-live="polite"></div><div class="row"><button class="btn" id="vsend">Растау хатын жіберу</button><button class="btn ghost" id="vcheck">Расталды — тексеру</button></div></div>`;
+  document.getElementById("vsend").onclick=async()=>{try{await DB.verifyAdminEmail(); document.getElementById("vmsg").textContent="Хат жіберілді. Email-дегі сілтемені ашыңыз.";}catch(e){document.getElementById("vmsg").textContent=errText(e);}};
+  document.getElementById("vcheck").onclick=async()=>{try{if(await DB.refreshAdminEmail()) location.reload(); else document.getElementById("vmsg").textContent="Email әлі расталмаған.";}catch(e){document.getElementById("vmsg").textContent=errText(e);}};
+}
+function reportControls(){ return `<form id="reportForm" class="card noprint" style="margin-bottom:16px"><h3>Нақты деректердің кезеңі</h3><div class="row"><label>Бастап <input type="date" name="from" value="${esc(reportPeriod.from)}"></label><label>Дейін <input type="date" name="to" value="${esc(reportPeriod.to)}"></label><button class="btn small">Қолдану</button><button type="button" class="btn ghost small" id="reportClear">Барлық күндер</button></div><small class="muted">Қазақстан уақыты (Asia/Almaty). Бастапқы деректер өзгермейді.</small><div id="reportError" aria-live="polite"></div></form>`; }
+function periodLabel(){return reportPeriod.from||reportPeriod.to ? `${reportPeriod.from||"…"} — ${reportPeriod.to||"…"}` : "Барлық күндер";}
+function dailyActivity(rows){
+  const groups=new Map();
+  for(const r of rows){const d=dayKey(r.createdAt); if(!d) continue; if(!groups.has(d)) groups.set(d,{count:0,people:new Set()}); const g=groups.get(d);g.count++;g.people.add(r.uid);}
+  return [...groups.entries()].sort(([a],[b])=>a.localeCompare(b));
+}
+function activityTable(groups, dateHeading="Нақты күн"){
+  const max=Math.max(1,...groups.map(([,g])=>g.count));
+  return `<div class="tablewrap"><table><thead><tr><th>${esc(dateHeading)}</th><th>Әрекеттер</th><th>Белсенді қатысушылар</th></tr></thead><tbody>${groups.map(([d,g])=>`<tr><td>${esc(d)}</td><td><div class="bar"><div class="progress"><i style="width:${pct(g.count,max)}%"></i></div><b>${g.count}</b></div></td><td>${g.people.size}</td></tr>`).join("")||'<tr><td colspan="3">Деректер жоқ</td></tr>'}</tbody></table></div>`;
+}
+/* Separate synthetic dataset. Never written to users/results or Firebase Authentication. */
+const DEMO_SCHEMA='digital-safety-synthetic-v1';
+const DEMO_LABEL='ДЕМО / СИНТЕТИКАЛЫҚ ДЕРЕКТЕР — нақты зерттеу нәтижелері емес';
+let demoPeriod={from:'2023-01-01',to:'2025-12-31'};
+const ROLE_PREFIX={student:'ST',teacher:'TC',parent:'PR',admin:'AD'};
+async function participantCodes(rows){
+  const ids=[...new Set(rows.map(r=>String(r.uid??'')).filter(Boolean))];
+  const pairs=await Promise.all(ids.map(async uid=>{
+    const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('dq-report-v1:'+uid));
+    return [uid,'P-'+Array.from(new Uint8Array(digest).slice(0,8),x=>x.toString(16).padStart(2,'0')).join('').toUpperCase()];
+  }));
+  return new Map(pairs);
+}
+function demoValidate(d){
+  if(!d||d.schema!==DEMO_SCHEMA||d.synthetic!==true||!Array.isArray(d.users)||!Array.isArray(d.events)||d.users.length!==286||d.events.length>10000) throw Error('Демо файл пішімі дұрыс емес.');
+  const counts={student:0,teacher:0,parent:0}, users=new Map(), min=Date.UTC(2023,0,1), max=Date.UTC(2026,0,1);
+  const dateOk=x=>Number.isSafeInteger(x)&&x>=min&&x<max;
+  for(const u of d.users){
+    if(!Object.hasOwn(counts,u.role)||!new RegExp('^DEMO-'+ROLE_PREFIX[u.role]+'-[0-9]{3}$').test(u.code)||users.has(u.code)||!dateOk(u.createdAt)) throw Error('Демо профиль жарамсыз.');
+    counts[u.role]++;users.set(u.code,u);
+  }
+  if(counts.student!==144||counts.teacher!==12||counts.parent!==130) throw Error('Демо қатысушылар саны дұрыс емес.');
+  const base=DEFAULT_CONTENT;
+  for(const e of d.events){
+    const u=users.get(e.code);
+    if(!u||!dateOk(e.createdAt)||e.createdAt<u.createdAt||!['survey','training','module','activity'].includes(e.type)) throw Error('Демо әрекет жарамсыз.');
+    if(e.type==='module'){
+      const t=base.TRAININGS[e.itemId];if(!t||t.role!==u.role||!t.modules.some(m=>m.id===e.moduleId))throw Error('Модуль жарамсыз.');
+    }else{
+      const item=e.type==='survey'?base.SURVEYS[e.itemId]:e.type==='training'?base.TRAININGS[e.itemId]:base.SCENARIOS[e.itemId]||base.CHECKLIST[e.itemId]||(e.itemId==='a_agree'?{role:'parent'}:null);
+      if(!item||item.role!==u.role||!Number.isFinite(e.score)||!Number.isFinite(e.max)||e.max<=0||e.score<0||e.score>e.max||!['low','mid','high'].includes(e.level)) throw Error('Демо нәтиже жарамсыз.');
+    }
+  }
+  // Ignore names supplied by uploaded files: demo labels cannot identify real people.
+  return {schema:DEMO_SCHEMA,synthetic:true,users:d.users.map(u=>({code:u.code,role:u.role,createdAt:u.createdAt,name:'Үлгі '+ROLES[u.role].name.toLowerCase()+' '+u.code.slice(-3)})),events:d.events.map(e=>({code:e.code,createdAt:e.createdAt,type:e.type,itemId:e.itemId,...(e.type==='module'?{moduleId:e.moduleId}:{score:e.score,max:e.max,level:e.level}),...(e.phase==='pre'||e.phase==='post'?{phase:e.phase}:{})}))};
+}
+const DEMO_TYPES={survey:'Сауалнама',training:'Тренинг аяқталды',module:'Модуль',activity:'Жаттығу'};
+function demoItem(e){const base=DEFAULT_CONTENT; const t=base.TRAININGS[e.itemId];return e.type==='module'?(t?.modules.find(m=>m.id===e.moduleId)?.title||e.moduleId):(base.SURVEYS[e.itemId]||t||base.SCENARIOS[e.itemId]||base.CHECKLIST[e.itemId])?.title||(e.itemId==='a_agree'?'Отбасылық цифрлық келісім':e.itemId);}
+async function adminSynthetic(box,privateView=false){
+  const uid=state.user.uid, alive=()=>box.isConnected&&hasAdminAccess(state.user)&&state.user.uid===uid;
+  box.innerHTML=`<div class="box"><b>${DEMO_LABEL}</b><br>2023–2025 — шартты кезең. Профильдер ойдан жасалған; Firebase Auth аккаунттары мен нақты кіру журналдары жоқ.</div><div class="card noprint"><label class="lbl">Демо TXT / JSON файлын жүктеу</label><input type="file" id="demoFile" accept=".txt,.json,application/json,text/plain"><button class="btn small" id="demoImport">Импорттау</button><div id="demoStatus" aria-live="polite"></div></div><div id="demoReport"><div class="loader">Жүктелуде...</div></div>`;
+  const out=box.querySelector('#demoReport'),status=box.querySelector('#demoStatus');
+  let dataset=null;
+  function draw(){
+    if(!alive())return;
+    if(!dataset){out.innerHTML='<p class="muted">Демо файлды импорттаңыз.</p>';return;}
+    const {users,events}=dataset, userMap=new Map(users.map(u=>[u.code,u]));
+    if(privateView){
+      out.innerHTML=`<div class="noprint"><h2>Жабық демо профильдер (286)</h2><p>Тек әкімшіге арналған. Атаулар шартты.</p><input type="text" id="demoQ" placeholder="Код немесе үлгі атауы" style="max-width:360px"><div class="tablewrap"><table><thead><tr><th>Код</th><th>Шартты атау</th><th>Рөл</th><th>Шартты тіркелу күні</th></tr></thead><tbody id="demoRows"></tbody></table></div></div><p class="muted">Басып шығару үшін демо есепті таңдаңыз.</p>`;
+      const q=out.querySelector('#demoQ'),tb=out.querySelector('#demoRows');
+      const redraw=()=>{const term=q.value.toLowerCase();tb.innerHTML=users.filter(u=>(u.code+' '+u.name).toLowerCase().includes(term)).map(u=>`<tr><td>${esc(u.code)}</td><td>${esc(u.name)}</td><td>${ROLES[u.role].name}</td><td>${fmtDate(u.createdAt)}</td></tr>`).join('');};q.oninput=redraw;redraw();return;
+    }
+    const {from,to}=demoPeriod, rows=events.filter(e=>inPeriod(e,from,to));
+    const registered=users.filter(u=>inPeriod(u,from,to));
+    const active=new Set(rows.map(e=>e.code));
+    const completed=new Set(rows.filter(e=>e.type==='training').map(e=>e.code));
+    const months=new Map();for(const e of rows){const month=dayKey(e.createdAt).slice(0,7);if(!months.has(month))months.set(month,{count:0,people:new Set()});const m=months.get(month);m.count++;m.people.add(e.code);}
+    const summary=['student','teacher','parent'].map(role=>`<tr><td>${ROLES[role].name}</td><td>${users.filter(u=>u.role===role).length}</td><td>${registered.filter(u=>u.role===role).length}</td><td>${[...active].filter(c=>userMap.get(c).role===role).length}</td><td>${[...completed].filter(c=>userMap.get(c).role===role).length}</td></tr>`).join('');
+    const tasks=new Map();for(const e of rows){const key=e.type+'|'+e.itemId+'|'+(e.moduleId||'');if(!tasks.has(key))tasks.set(key,{e,n:0,c:new Set(),s:0,m:0});const t=tasks.get(key);t.n++;t.c.add(e.code);if(e.max){t.s+=e.score/e.max;t.m++;}}
+    const participants=users.filter(u=>active.has(u.code)||registered.includes(u)).map(u=>{const a=rows.filter(e=>e.code===u.code);return `<tr><td>${esc(u.code)}</td><td>${ROLES[u.role].name}</td><td>${a.length}</td><td>${a.filter(e=>e.type==='module').length}</td><td>${a.some(e=>e.type==='training')?'Иә':'—'}</td></tr>`;}).join('');
+    out.innerHTML=`<form id="demoPeriodForm" class="card noprint"><h3>Шартты кезең</h3><div class="row"><label>Бастап <input type="date" name="from" min="2023-01-01" max="2025-12-31" value="${from}" required></label><label>Дейін <input type="date" name="to" min="2023-01-01" max="2025-12-31" value="${to}" required></label><button class="btn small">Қолдану</button><button type="button" id="demoCSV" class="btn ghost small">CSV (ДЕМО)</button><button type="button" id="demoPrint" class="btn ghost small">Басып шығару</button></div><div id="demoDateError"></div></form><h2>ДЕМО — ${from} — ${to}</h2><div class="grid g3">${[['Демо профильдер (барлығы)',users.length],['Кезеңдегі шартты тіркелулер',registered.length],['Шартты әрекеттер',rows.length],['Белсенді үлгі қатысушылар',active.size],['Курсты аяқтаған үлгілер',completed.size],['Модуль әрекеттері',rows.filter(e=>e.type==='module').length]].map(([l,v])=>`<div class="card"><div class="muted">${l}</div><b style="font-size:28px">${v}</b></div>`).join('')}</div><h2>Рөлдер бойынша</h2><div class="tablewrap"><table><thead><tr><th>Рөл</th><th>Барлығы</th><th>Кезеңде тіркелді</th><th>Белсенді</th><th>Аяқтады</th></tr></thead><tbody>${summary}</tbody></table></div><h2>Айлар бойынша шартты белсенділік</h2>${activityTable([...months.entries()].sort(([a],[b])=>a.localeCompare(b)),'Демо айы')}<h2>Тапсырмалар бойынша</h2><div class="tablewrap"><table><thead><tr><th>Түрі</th><th>Тапсырма</th><th>Әрекеттер</th><th>Қатысушылар</th><th>Орташа балл</th></tr></thead><tbody>${[...tasks.values()].map(t=>`<tr><td>${DEMO_TYPES[t.e.type]}</td><td>${esc(demoItem(t.e))}</td><td>${t.n}</td><td>${t.c.size}</td><td>${t.m?Math.round(t.s/t.m*100)+'%':'—'}</td></tr>`).join('')}</tbody></table></div><h2>Қатысушылар кодтары</h2><div class="tablewrap"><table><thead><tr><th>Код</th><th>Рөл</th><th>Әрекет</th><th>Модуль</th><th>Курс аяқталды</th></tr></thead><tbody>${participants}</tbody></table></div><p><b>${DEMO_LABEL}</b></p>`;
+    const form=out.querySelector('#demoPeriodForm');form.onsubmit=e=>{e.preventDefault();const f=form.elements.from.value,t=form.elements.to.value;if(!validDay(f)||!validDay(t)||f>t||f<'2023-01-01'||t>'2025-12-31'){out.querySelector('#demoDateError').textContent='Күндерді тексеріңіз.';return;}demoPeriod={from:f,to:t};draw();};
+    out.querySelector('#demoPrint').onclick=()=>window.print();out.querySelector('#demoCSV').onclick=()=>csvDownload(`SYNTHETIC_DEMO_${from}_${to}.csv`,['Дерек түрі','Шартты күні','Қатысушы коды','Рөл','Әрекет','Тапсырма','Кезең','Балл','Макс'],rows.map(e=>[DEMO_LABEL,dayKey(e.createdAt),e.code,ROLES[userMap.get(e.code).role].name,DEMO_TYPES[e.type],demoItem(e),e.phase||'',e.score??'',e.max??'']));
+  }
+  box.querySelector('#demoImport').onclick=async()=>{const f=box.querySelector('#demoFile').files[0];if(!f){status.textContent='Файлды таңдаңыз.';return;}const btn=box.querySelector('#demoImport');btn.disabled=true;try{if(f.size>2e6)throw Error('Файл тым үлкен.');const d=demoValidate(JSON.parse(await f.text()));if(!alive())return;await DB.saveSynthetic(d);if(!alive())return;dataset=d;status.textContent='Демо деректер бөлек сақталды.';draw();}catch(e){if(alive())status.textContent=errText(e);}finally{btn.disabled=false;}};
+  try{const d=await DB.loadSynthetic();if(!alive())return;dataset=d?demoValidate(d):null;draw();}catch(e){if(alive()){out.textContent=errText(e);}}
+}
+
 const pct = (a,b) => b ? Math.round(a/b*100) : 0;
 function csvDownload(name, head, rows){
-  const q = v => `"${String(v??"").replace(/"/g,'""')}"`;
+  const q = v => {let str=String(v??"");if(typeof v!=="number"&&/^[=+@\-\t\r]/.test(str))str="'"+str;return `"${str.replace(/"/g,'""')}"`;};
   const blob = new Blob(["\ufeff"+[head.map(q).join(";")].concat(rows.map(r=>r.map(q).join(";"))).join("\n")], {type:"text/csv;charset=utf-8"});
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
 }
@@ -1058,30 +1185,42 @@ function meter(label, val, max, color){
 }
 
 async function viewAdmin(tab){
-  tab = tab || "stats";
+  if (!hasAdminAccess(state.user)) return go("dash");
+  tab = ADMIN_TABS.some(([k])=>k===tab)?tab:"stats";
+  const adminUid=state.user.uid;
   $app.innerHTML = `
   <div class="row space"><div><span class="tag">🛠️ Әкімші</span><h2 style="margin:4px 0">Әкімші панелі</h2></div></div>
   <div class="tabs">${ADMIN_TABS.map(([k,n])=>`<button class="${k===tab?"on":""}" data-go="admin" data-arg="${k}">${n}</button>`).join("")}</div>
   <div id="adm"><div class="loader">Жүктелуде...</div></div>`;
   const box = document.getElementById("adm");
   if (tab==="content") return adminContent(box);
+  if (tab==="synthetic"||tab==="syntheticUsers") return adminSynthetic(box,tab==="syntheticUsers");
   let users=[], results=[];
   try{ [users, results] = await Promise.all([DB.allUsers(), DB.allResults()]); }
   catch(err){ box.innerHTML = `<div class="err">${errText(err)}<br>Firebase ережелерінде әкімші email-і көрсетілгенін тексеріңіз.</div>`; return; }
-  if (tab==="stats") return adminStats(box, users, results);
-  if (tab==="users") return adminUsers(box, users);
-  if (tab==="results") return adminResults(box, results);
+  if(!box.isConnected || !hasAdminAccess(state.user) || state.user.uid!==adminUid) return;
+  const codes=await participantCodes([...users,...results]);
+  if(!box.isConnected||!hasAdminAccess(state.user)||state.user.uid!==adminUid)return;
+  if (tab==="users") return adminUsers(box, users,codes);
+  box.innerHTML=reportControls()+`<p class="muted">Нақты кезең: <b>${esc(periodLabel())}</b></p><div id="reportBody"></div>`;
+  const form=document.getElementById("reportForm");
+  form.onsubmit=e=>{e.preventDefault();const from=form.elements.from.value,to=form.elements.to.value;if((from&&!validDay(from))||(to&&!validDay(to))||(from&&to&&from>to)){document.getElementById("reportError").textContent="Күндерді дұрыс таңдаңыз.";return;}reportPeriod={from,to};viewAdmin(tab);};
+  document.getElementById("reportClear").onclick=()=>{reportPeriod={from:"",to:""};viewAdmin(tab);};
+  const reportBody=document.getElementById("reportBody"), filtered=results.filter(r=>inPeriod(r,reportPeriod.from,reportPeriod.to));
+  if(tab==="stats") return adminStats(reportBody,users,filtered);
+  if(tab==="results") return adminResults(reportBody,filtered,codes);
 }
 
 function adminStats(box, users, results){
   const byRole = {student:0,parent:0,teacher:0};
   users.forEach(u=>{ if(byRole[u.role]!==undefined) byRole[u.role]++; });
-  const week = Date.now()-7*864e5;
-  const active = new Set(results.filter(r=>r.createdAt>week).map(r=>r.uid)).size;
+  const periodEnd=reportPeriod.to||dayKey(Date.now());
+  const weekStart=dayFromNumber(dayNumber(periodEnd)-6);
+  const active = new Set(results.filter(r=>inPeriod(r,weekStart,periodEnd)).map(r=>r.uid)).size;
   // сауалнамалар: әр пайдаланушының соңғы нәтижесі
   const surveyBlocks = Object.entries(SURVEYS).map(([id,s])=>{
     const latest = {};
-    results.filter(r=>r.itemId===id).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)).forEach(r=>{ if(!latest[r.uid]) latest[r.uid]=r; });
+    results.filter(r=>r.itemId===id).sort(dateSort).forEach(r=>{ if(!latest[r.uid]) latest[r.uid]=r; });
     const L = Object.values(latest); const n = L.length;
     const dist = {low:0,mid:0,high:0}; L.forEach(r=>dist[r.level]=(dist[r.level]||0)+1);
     const comp = {}; L.forEach(r=>Object.entries(r.components||{}).forEach(([c,v])=>{ comp[c]=comp[c]||{s:0,m:0}; comp[c].s+=v.score; comp[c].m+=v.max; }));
@@ -1111,22 +1250,24 @@ function adminStats(box, users, results){
   users.filter(u=>u.role!=="admin").forEach(u=>{ const k=(u.school||"Көрсетілмеген").trim(); schools[k]=schools[k]||{student:0,parent:0,teacher:0}; if(schools[k][u.role]!==undefined) schools[k][u.role]++; });
   box.innerHTML = `
   <div class="grid g3">
-    <div class="card"><div class="muted">Барлық пайдаланушылар</div><div style="font-size:32px;font-weight:800">${users.filter(u=>u.role!=="admin").length}</div>
+    <div class="card"><div class="muted">Тіркелген пайдаланушылар (барлығы)</div><div style="font-size:32px;font-weight:800">${users.filter(u=>u.role!=="admin").length}</div>
       <small class="muted">${ROLES.student.icon} ${byRole.student} · ${ROLES.parent.icon} ${byRole.parent} · ${ROLES.teacher.icon} ${byRole.teacher}</small></div>
-    <div class="card"><div class="muted">Барлық нәтижелер</div><div style="font-size:32px;font-weight:800">${results.length}</div><small class="muted">сауалнама, тренинг, жаттығу</small></div>
-    <div class="card"><div class="muted">Соңғы 7 күнде белсенді</div><div style="font-size:32px;font-weight:800">${active}</div><small class="muted">пайдаланушы</small></div>
+    <div class="card"><div class="muted">Кезеңдегі нәтижелер</div><div style="font-size:32px;font-weight:800">${results.length}</div><small class="muted">сауалнама, тренинг, жаттығу</small></div>
+    <div class="card"><div class="muted">Кезеңнің соңғы 7 күнінде белсенді</div><div style="font-size:32px;font-weight:800">${active}</div><small class="muted">${esc(weekStart)} — ${esc(periodEnd)}</small></div>
   </div>
-  <h2>📋 Сауалнамалар</h2><div class="grid g2">${surveyBlocks}</div>
-  <h2>🎓 Тренингтер</h2><div class="grid g2">${trainBlocks}</div>
+  <h2>Күндер бойынша нақты белсенділік</h2><p>Кезеңдегі бірегей қатысушылар: <b>${new Set(results.map(r=>r.uid)).size}</b>. Күні белгісіз нәтижелер: ${results.filter(r=>!dayKey(r.createdAt)).length}.</p>${activityTable(dailyActivity(results))}
+  <h2>📋 Сауалнамалар (таңдалған кезең)</h2><div class="grid g2">${surveyBlocks}</div>
+  <h2>🎓 Тренингтер (ағымдағы жиынтық прогресс)</h2><p class="muted">Модульдерге жеке күн жазылмағандықтан, бұл бөлім тарихи кезең бойынша сүзілмейді.</p><div class="grid g2">${trainBlocks}</div>
   <h2>🧩 Жаттығулар</h2>
   <div class="tablewrap"><table><thead><tr><th>Жаттығу</th><th>Рөл</th><th>Орындалды (рет)</th><th>Қатысушылар</th><th>Орташа нәтиже</th></tr></thead><tbody>${actRows}</tbody></table></div>
-  <h2>🏫 Мектептер бойынша</h2>
+  <h2>🏫 Мектептер бойынша (барлық тіркелгендер)</h2>
   <div class="tablewrap"><table><thead><tr><th>Мектеп</th><th>Оқушы</th><th>Ата-ана</th><th>Мұғалім</th></tr></thead><tbody>
   ${Object.entries(schools).sort((a,b)=>a[0].localeCompare(b[0])).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v.student}</td><td>${v.parent}</td><td>${v.teacher}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">Деректер жоқ</td></tr>`}
   </tbody></table></div>`;
 }
 
-function adminUsers(box, users){
+function adminUsers(box, users,codes){
+  box.classList.add("noprint");
   users.sort((a,b)=>String(a.name).localeCompare(String(b.name)));
   box.innerHTML = `
   <div class="row" style="margin-bottom:12px">
@@ -1135,14 +1276,14 @@ function adminUsers(box, users){
     <button class="btn ghost small" id="csv">⬇️ Excel (CSV)</button>
   </div>
   <div id="msg"></div>
-  <div class="tablewrap"><table><thead><tr><th>Аты-жөні</th><th>Email</th><th>Рөлі</th><th>Мектеп</th><th>Сынып</th><th>Сынып коды</th><th>Модульдер</th></tr></thead><tbody id="tb"></tbody></table></div>
+  <div class="tablewrap"><table><thead><tr><th>Қатысушы коды</th><th>Аты-жөні</th><th>Email</th><th>Рөлі</th><th>Мектеп</th><th>Сынып</th><th>Сынып коды</th><th>Тіркелген күні</th><th>Модульдер</th></tr></thead><tbody id="tb"></tbody></table></div>
   <p class="muted" style="font-size:14px">Рөлді өзгерту үшін тізімнен жаңа рөлді таңдаңыз, ол бірден сақталады. Мұғалім рөлін берсеңіз, оған сынып коды автоматты түрде жасалады.</p>`;
   const tb = document.getElementById("tb");
   const filt = ()=>{ const q = document.getElementById("q").value.toLowerCase(), r = document.getElementById("r").value;
     return users.filter(u=>(!r||u.role===r) && (!q || [u.name,u.email,u.school].join(" ").toLowerCase().includes(q))); };
-  const draw = ()=>{ tb.innerHTML = filt().map(u=>`<tr><td>${esc(u.name)}</td><td>${esc(u.email)}</td>
+  const draw = ()=>{ tb.innerHTML = filt().map(u=>`<tr><td>${esc(codes.get(u.uid))}</td><td>${esc(u.name)}</td><td>${esc(u.email)}</td>
     <td><select data-uid="${esc(u.uid)}" style="padding:5px;font-size:14px">${["student","parent","teacher"].map(k=>`<option value="${k}" ${u.role===k?"selected":""}>${ROLES[k].name}</option>`).join("")}${u.role==="admin"?`<option selected value="admin">Әкімші</option>`:""}</select></td>
-    <td>${esc(u.school)}</td><td>${esc(u.grade)}</td><td>${esc(u.classCode)}</td><td>${Object.keys(u.progress||{}).length}</td></tr>`).join("") || `<tr><td colspan="7" class="muted">Табылмады</td></tr>`;
+    <td>${esc(u.school)}</td><td>${esc(u.grade)}</td><td>${esc(u.classCode)}</td><td>${fmtDate(u.createdAt)||"—"}</td><td>${Object.keys(u.progress||{}).length}</td></tr>`).join("") || `<tr><td colspan="9" class="muted">Табылмады</td></tr>`;
     tb.querySelectorAll("select").forEach(sel=>sel.onchange = async ()=>{
       const u = users.find(x=>x.uid===sel.dataset.uid); const data = {role: sel.value};
       if (sel.value==="teacher" && (!u.classCode || u.role!=="teacher")) data.classCode = genCode();
@@ -1151,37 +1292,18 @@ function adminUsers(box, users){
     });
   };
   document.getElementById("q").oninput = draw; document.getElementById("r").onchange = draw; draw();
-  document.getElementById("csv").onclick = ()=>csvDownload("paidalanushylar.csv", ["Аты-жөні","Email","Рөлі","Мектеп","Сынып","Сынып коды","Өтілген модульдер"],
-    filt().map(u=>[u.name,u.email,ROLES[u.role]?.name||u.role,u.school,u.grade,u.classCode,Object.keys(u.progress||{}).length]));
+  document.getElementById("csv").onclick = ()=>csvDownload("PRIVATE_paidalanushylar.csv", ["Қатысушы коды","Аты-жөні","Email","Рөлі","Мектеп","Сынып","Сынып коды","Тіркелген күні","Өтілген модульдер"],
+    filt().map(u=>[codes.get(u.uid),u.name,u.email,ROLES[u.role]?.name||u.role,u.school,u.grade,u.classCode,fmtDate(u.createdAt),Object.keys(u.progress||{}).length]));
 }
 
-function adminResults(box, results){
-  results.sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
-  const items = [...new Set(results.map(r=>r.itemId))];
-  box.innerHTML = `
-  <div class="row" style="margin-bottom:12px">
-    <select id="r" style="max-width:180px"><option value="">Барлық рөлдер</option>${["student","parent","teacher"].map(k=>`<option value="${k}">${ROLES[k].name}</option>`).join("")}</select>
-    <select id="it" style="max-width:320px"><option value="">Барлық тапсырмалар</option>${items.map(i=>`<option value="${esc(i)}">${esc(i==="a_agree"?"Отбасылық цифрлық келісім":itemTitle(i))}</option>`).join("")}</select>
-    <input type="text" id="q" placeholder="Аты немесе сынып коды..." style="max-width:240px">
-    <button class="btn ghost small" id="csv">⬇️ Excel (CSV)</button>
-  </div>
-  <div id="msg"></div>
-  <div class="tablewrap"><table><thead><tr><th>Күні</th><th>Аты-жөні</th><th>Рөлі</th><th>Сынып коды</th><th>Тапсырма</th><th>Балл</th><th>Деңгей</th><th></th></tr></thead><tbody id="tb"></tbody></table></div>`;
-  const filt = ()=>{ const r=document.getElementById("r").value, it=document.getElementById("it").value, q=document.getElementById("q").value.toLowerCase();
-    return results.filter(x=>(!r||x.role===r)&&(!it||x.itemId===it)&&(!q||[x.name,x.classCode].join(" ").toLowerCase().includes(q))); };
-  const draw = ()=>{
-    document.getElementById("tb").innerHTML = filt().map(x=>`<tr><td>${fmtDate(x.createdAt)}</td><td>${esc(x.name)}</td><td>${esc(ROLES[x.role]?.name||x.role)}</td><td>${esc(x.classCode)}</td>
-      <td>${esc(x.itemId==="a_agree"?"Отбасылық цифрлық келісім":itemTitle(x.itemId))}</td><td>${x.score}/${x.max}</td><td class="lvl ${x.level}">${LVL[x.level]||""}</td>
-      <td><button class="btn ghost small" data-del="${esc(x.id)}" title="Жою">🗑️</button></td></tr>`).join("") || `<tr><td colspan="8" class="muted">Нәтиже жоқ</td></tr>`;
-    document.querySelectorAll("[data-del]").forEach(b=>b.onclick = async ()=>{
-      if (b.dataset.confirm!=="1"){ b.dataset.confirm="1"; b.textContent="Жою?"; return; }
-      try{ await DB.deleteResult(b.dataset.del); results = results.filter(r=>r.id!==b.dataset.del); draw(); }
-      catch(err){ document.getElementById("msg").innerHTML = `<div class="err">${errText(err)}</div>`; }
-    });
-  };
-  ["r","it"].forEach(i=>document.getElementById(i).onchange=draw); document.getElementById("q").oninput=draw; draw();
-  document.getElementById("csv").onclick = ()=>csvDownload("natizheler.csv", ["Күні","Аты-жөні","Рөлі","Сынып коды","Тапсырма","Балл","Макс","Деңгей","Компонент 1","Компонент 2","Компонент 3"],
-    filt().map(x=>{ const c = Object.values(x.components||{}); return [fmtDate(x.createdAt),x.name,ROLES[x.role]?.name,x.classCode,itemTitle(x.itemId),x.score,x.max,LVL[x.level]||"",c[0]?.score??"",c[1]?.score??"",c[2]?.score??""]; }));
+function adminResults(box, results,codes){
+  results.sort(dateSort);const items=[...new Set(results.map(r=>r.itemId))];
+  box.innerHTML=`<h2>Нақты деректер — кодталған есеп</h2><p class="muted">Аты-жөні, email және сынып коды есепке енгізілмейді.</p><div class="row noprint"><select id="r" style="max-width:180px"><option value="">Барлық рөлдер</option>${['student','parent','teacher'].map(k=>`<option value="${k}">${ROLES[k].name}</option>`).join('')}</select><select id="it" style="max-width:320px"><option value="">Барлық тапсырмалар</option>${items.map(i=>`<option value="${esc(i)}">${esc(itemTitle(i))}</option>`).join('')}</select><input type="text" id="q" placeholder="Қатысушы коды" style="max-width:240px"><button class="btn ghost small" id="csv">CSV</button><button class="btn ghost small" id="printReport">Басып шығару</button></div><div class="tablewrap"><table><thead><tr><th>Күні</th><th>Қатысушы коды</th><th>Рөлі</th><th>Тапсырма</th><th>Балл</th><th>Деңгей</th></tr></thead><tbody id="tb"></tbody></table></div>`;
+  const code=x=>codes.get(x.uid)||'—';
+  const filt=()=>{const r=box.querySelector('#r').value,it=box.querySelector('#it').value,q=box.querySelector('#q').value.toLowerCase();return results.filter(x=>(!r||x.role===r)&&(!it||x.itemId===it)&&(!q||code(x).toLowerCase().includes(q)));};
+  const draw=()=>{box.querySelector('#tb').innerHTML=filt().map(x=>`<tr><td>${fmtDate(x.createdAt)}</td><td>${esc(code(x))}</td><td>${esc(ROLES[x.role]?.name||x.role)}</td><td>${esc(itemTitle(x.itemId))}</td><td>${esc(x.score)}/${esc(x.max)}</td><td>${LVL[x.level]||''}</td></tr>`).join('')||'<tr><td colspan="6">Нәтиже жоқ</td></tr>';};
+  ['r','it'].forEach(i=>box.querySelector('#'+i).onchange=draw);box.querySelector('#q').oninput=draw;draw();
+  box.querySelector('#printReport').onclick=()=>window.print();box.querySelector('#csv').onclick=()=>csvDownload('coded_real_report.csv',['Күні','Қатысушы коды','Рөл','Тапсырма','Балл','Макс','Деңгей'],filt().map(x=>[fmtDate(x.createdAt),code(x),ROLES[x.role]?.name,itemTitle(x.itemId),x.score,x.max,LVL[x.level]||'']));
 }
 
 /* ----- Мазмұн редакторы ----- */
@@ -1295,6 +1417,8 @@ function adminContent(box){
    ========================================================= */
 try{ applyContent(await DB.loadContent()); }catch(e){ console.warn("content", e); }
 DB.onAuth(async u=>{
+  reportPeriod={from:"",to:""};
+  demoPeriod={from:"2023-01-01",to:"2025-12-31"};
   state.user = u; state.profile = null;
   if (u){
     try{ state.profile = await DB.getProfile(u.uid); }catch(e){ console.error(e); }
@@ -1303,7 +1427,8 @@ DB.onAuth(async u=>{
       await new Promise(r=>setTimeout(r,1200));
       try{ state.profile = await DB.getProfile(u.uid); }catch(e){}
     }
-    if (isAdminEmail(u.email)) state.profile = {...(state.profile||{}), name: state.profile?.name || "Әкімші", role:"admin", progress: state.profile?.progress||{}};
+    if (hasAdminAccess(u)) state.profile = {...(state.profile||{}), name: state.profile?.name || "Әкімші", role:"admin", progress: state.profile?.progress||{}};
+    else if (state.profile?.role==="admin") state.profile = {...state.profile,role:"student"};
   }
   render();
 });
