@@ -137,6 +137,8 @@ window.FIREBASE_CONFIG = {
    Тот же email нужно вписать в правила Firebase (firestore.rules).
    Несколько админов: ["a@gmail.com", "b@gmail.com"] */
 window.ADMIN_EMAILS = ["tezekova.o@gmail.com"];
+// Replace with the verified observer email (same in Firestore rules).
+window.OBSERVER_EMAILS = ["OBSERVER_EMAIL_HERE"];
 </script>
 <!-- ================= Осы жерден төмен өзгертпеңіз ================= -->
 
@@ -416,8 +418,13 @@ function applyContent(c){
   ({HOME=HOME, DIRECTIONS=DIRECTIONS, SURVEYS=SURVEYS, TRAININGS=TRAININGS, SCENARIOS=SCENARIOS, CHECKLIST=CHECKLIST, INTEGRATION=INTEGRATION, DIAGNOSTIC=DIAGNOSTIC, LEVEL_TEXT=LEVEL_TEXT} = c);
 }
 const ADMINS = (window.ADMIN_EMAILS||[]).map(e=>String(e).trim().toLowerCase()).filter(Boolean);
-const isAdminEmail = e => !!e && ADMINS.includes(String(e).toLowerCase());
-const hasAdminAccess = u => !!u && isAdminEmail(u.email) && (!USE_FB || u.emailVerified===true);
+const OBSERVERS=(window.OBSERVER_EMAILS||[]).map(e=>String(e).trim().toLowerCase()).filter(e=>e.includes("@")&&!ADMINS.includes(e));
+const isSuperEmail=e=>!!e&&ADMINS.includes(String(e).toLowerCase());
+const isObserverEmail=e=>!!e&&OBSERVERS.includes(String(e).toLowerCase());
+const isAdminEmail=e=>isSuperEmail(e)||isObserverEmail(e);
+const hasSuperAccess=u=>!!u&&isSuperEmail(u.email)&&(!USE_FB||u.emailVerified===true);
+const hasObserverAccess=u=>!!u&&USE_FB&&u.emailVerified===true&&isObserverEmail(u.email);
+const hasAdminAccess=u=>hasSuperAccess(u)||hasObserverAccess(u);
 
 /* =========================================================
    2. ДЕРЕКТЕР ҚАБАТЫ (Firebase немесе демо)
@@ -455,7 +462,7 @@ if (USE_FB) {
     async updateUser(uid, data){ await fs.setDoc(fs.doc(db,"users",uid), data, {merge:true}); },
     async deleteResult(id){ await fs.deleteDoc(fs.doc(db,"results",id)); },
     async saveSynthetic(d){
-      if(!hasAdminAccess(state.user))throw Error("Admin only");
+      if(!hasSuperAccess(state.user))throw Error("Admin only");
       const data=JSON.stringify(d), chunks=data.match(/[\s\S]{1,50000}/g)||[];
       if(chunks.length>30)throw Error("Demo dataset too large");
       const batch=fs.writeBatch(db);
@@ -469,6 +476,22 @@ if (USE_FB) {
       const n=m.data().count;if(!Number.isInteger(n)||n<1||n>30)throw Error("Invalid demo manifest");
       const parts=await Promise.all(Array.from({length:n},(_,i)=>fs.getDoc(fs.doc(db,"syntheticReports","part_"+i))));
       return JSON.parse(parts.map(x=>{if(!x.exists()||x.data().synthetic!==true)throw Error("Missing demo part");return x.data().part;}).join(""));
+    },
+    async saveActualReport(d){
+      if(!hasSuperAccess(state.user))throw Error("Admin only");
+      const chunks=JSON.stringify(d).match(/[\s\S]{1,50000}/g)||[];
+      if(chunks.length>100)throw Error("Report too large");
+      const batch=fs.writeBatch(db);
+      chunks.forEach((part,i)=>batch.set(fs.doc(db,"codedActualReports","part_"+i),{part}));
+      batch.set(fs.doc(db,"codedActualReports","manifest"),{count:chunks.length,updatedAt:fs.serverTimestamp()});
+      await batch.commit();
+    },
+    async loadActualReport(){
+      if(!hasAdminAccess(state.user))throw Error("Admin only");
+      const m=await fs.getDoc(fs.doc(db,"codedActualReports","manifest"));if(!m.exists())return null;
+      const n=m.data().count;if(!Number.isInteger(n)||n<1||n>100)throw Error("Invalid report manifest");
+      const parts=await Promise.all(Array.from({length:n},(_,i)=>fs.getDoc(fs.doc(db,"codedActualReports","part_"+i))));
+      return JSON.parse(parts.map(x=>{if(!x.exists())throw Error("Missing report part");return x.data().part;}).join(""));
     },
     async loadContent(){ const s = await fs.getDoc(fs.doc(db,"site","content")); return s.exists() ? JSON.parse(s.data().json) : null; },
     async saveContent(c){ await fs.setDoc(fs.doc(db,"site","content"), {json: JSON.stringify(c), updatedAt: Date.now()}); }
@@ -505,8 +528,10 @@ if (USE_FB) {
     async allResults(){ return (L.get("results")||[]).map((r,i)=>({id:String(r.createdAt)+"_"+i, ...r})); },
     async updateUser(uid, data){ const u=L.get("users"); u[uid] = {...u[uid], ...data}; L.set("users",u); },
     async deleteResult(id){ const a=L.get("results")||[]; L.set("results", a.filter((r,i)=>String(r.createdAt)+"_"+i!==id)); },
-    async saveSynthetic(d){if(!hasAdminAccess(state.user))throw Error("Admin only");L.set("synthetic_report",d);},
+    async saveSynthetic(d){if(!hasSuperAccess(state.user))throw Error("Admin only");L.set("synthetic_report",d);},
     async loadSynthetic(){if(!hasAdminAccess(state.user))throw Error("Admin only");return L.get("synthetic_report");},
+    async saveActualReport(d){if(!hasSuperAccess(state.user))throw Error("Admin only");L.set("coded_actual_report",d);},
+    async loadActualReport(){return L.get("coded_actual_report");},
     async loadContent(){ return L.get("content"); },
     async saveContent(c){ L.set("content", c); }
   };
@@ -597,6 +622,10 @@ function render(){
   window.scrollTo(0,0);
   const needAuth = ["dash","survey","training","scenario","checklist","password","agreement","integration","diagnostic","classres","results","admin"];
   if (needAuth.includes(view) && !state.user) return viewLogin();
+  if(state.user&&isObserverEmail(state.user.email)&&needAuth.includes(view)){
+    if(!hasObserverAccess(state.user))return viewAdminVerification();
+    return viewAdmin(view==="admin"?arg:"stats");
+  }
   if (needAuth.includes(view) && !state.profile) return $app.innerHTML = `<div class="loader">Профиль жүктелуде...</div>`;
   switch(view){
     case "login": return state.user ? go("dash") : viewLogin();
@@ -1088,7 +1117,7 @@ async function viewMyResults(){
 /* =========================================================
    5б. ӘКІМШІ ПАНЕЛІ (АДМИН)
    ========================================================= */
-const ADMIN_TABS = [["stats","📊 Нақты статистика"],["results","📋 Кодталған есеп"],["users","🔒 Жеке профильдер"],["synthetic","🧪 Демо есеп"],["syntheticUsers","🔒 Демо профильдер"],["content","✏️ Мазмұнды өңдеу"]];
+const ADMIN_TABS = [["stats","📊 Жалпы статистика"],["profiles","📋 Кодталған профильдер"],["users","🔒 Жеке профильдер"],["synthetic","Импорт / синтетикалық деректер"],["content","✏️ Мазмұнды өңдеу"]];
 let reportPeriod = {from:"",to:""};
 function viewAdminVerification(){
   $app.innerHTML = `<div class="card"><h2>Әкімші email-ін растау</h2><p>Әкімші панелін ашу үшін email мекенжайын растаңыз.</p><div id="vmsg" aria-live="polite"></div><div class="row"><button class="btn" id="vsend">Растау хатын жіберу</button><button class="btn ghost" id="vcheck">Расталды — тексеру</button></div></div>`;
@@ -1184,33 +1213,94 @@ function meter(label, val, max, color){
   return `<div class="bar"><div class="name">${label}</div><div class="progress"><i style="width:${pct(val,max)}%${color?`;background:var(--${color})`:""}"></i></div><b style="min-width:70px;text-align:right">${val}${max!==undefined?` <small class="muted">(${pct(val,max)}%)</small>`:""}</b></div>`;
 }
 
-async function viewAdmin(tab){
-  if (!hasAdminAccess(state.user)) return go("dash");
-  tab = ADMIN_TABS.some(([k])=>k===tab)?tab:"stats";
-  const adminUid=state.user.uid;
-  $app.innerHTML = `
-  <div class="row space"><div><span class="tag">🛠️ Әкімші</span><h2 style="margin:4px 0">Әкімші панелі</h2></div></div>
-  <div class="tabs">${ADMIN_TABS.map(([k,n])=>`<button class="${k===tab?"on":""}" data-go="admin" data-arg="${k}">${n}</button>`).join("")}</div>
-  <div id="adm"><div class="loader">Жүктелуде...</div></div>`;
-  const box = document.getElementById("adm");
-  if (tab==="content") return adminContent(box);
-  if (tab==="synthetic"||tab==="syntheticUsers") return adminSynthetic(box,tab==="syntheticUsers");
-  let users=[], results=[];
-  try{ [users, results] = await Promise.all([DB.allUsers(), DB.allResults()]); }
-  catch(err){ box.innerHTML = `<div class="err">${errText(err)}<br>Firebase ережелерінде әкімші email-і көрсетілгенін тексеріңіз.</div>`; return; }
-  if(!box.isConnected || !hasAdminAccess(state.user) || state.user.uid!==adminUid) return;
-  const codes=await participantCodes([...users,...results]);
-  if(!box.isConnected||!hasAdminAccess(state.user)||state.user.uid!==adminUid)return;
-  if (tab==="users") return adminUsers(box, users,codes);
-  box.innerHTML=reportControls()+`<p class="muted">Нақты кезең: <b>${esc(periodLabel())}</b></p><div id="reportBody"></div>`;
-  const form=document.getElementById("reportForm");
-  form.onsubmit=e=>{e.preventDefault();const from=form.elements.from.value,to=form.elements.to.value;if((from&&!validDay(from))||(to&&!validDay(to))||(from&&to&&from>to)){document.getElementById("reportError").textContent="Күндерді дұрыс таңдаңыз.";return;}reportPeriod={from,to};viewAdmin(tab);};
-  document.getElementById("reportClear").onclick=()=>{reportPeriod={from:"",to:""};viewAdmin(tab);};
-  const reportBody=document.getElementById("reportBody"), filtered=results.filter(r=>inPeriod(r,reportPeriod.from,reportPeriod.to));
-  if(tab==="stats") return adminStats(reportBody,users,filtered);
-  if(tab==="results") return adminResults(reportBody,filtered,codes);
+// Shared read-only analysis: actual and synthetic counts are never added together.
+const REPORT_ROLES=['student','teacher','parent'];
+const SOURCE_NAMES={real:'Нақты деректер',synthetic:'Синтетикалық үлгі'};
+const REPORT_TYPES={survey:'Сауалнама',training:'Курс аяқталды',module:'Модуль',activity:'Жаттығу'};
+let sharedPeriod={from:'',to:''};
+function reportDay(t){const d=dayKey(t);return d?Date.parse(d+'T12:00:00Z'):null;}
+function knownReportItem(id){return typeof id==='string'&&(Object.hasOwn(SURVEYS,id)||Object.hasOwn(TRAININGS,id)||Object.hasOwn(SCENARIOS,id)||Object.hasOwn(CHECKLIST,id)||id==='a_agree');}
+async function makeRealReport(){
+  if(!hasSuperAccess(state.user))throw Error('Admin only');
+  const [all,results]=await Promise.all([DB.allUsers(),DB.allResults()]);
+  const users=all.filter(u=>REPORT_ROLES.includes(u.role)&&!isAdminEmail(u.email));
+  const codes=await participantCodes(users), map=new Map(users.map(u=>[u.uid,u]));
+  return {schema:'coded-actual-v1',publishedAt:Date.now(),users:users.map(u=>({code:codes.get(u.uid),role:u.role,createdAt:reportDay(u.createdAt),modules:Object.entries(TRAININGS).filter(([k,t])=>t.role===u.role).reduce((n,[k,t])=>n+t.modules.filter(m=>u.progress?.[k+'_'+m.id]===true).length,0)})),
+    events:results.filter(r=>map.has(r.uid)&&knownReportItem(r.itemId)&&['survey','training','activity'].includes(r.type)&&Number.isFinite(r.score)&&Number.isFinite(r.max)&&r.max>0&&r.score>=0&&r.score<=r.max).map(r=>({code:codes.get(r.uid),createdAt:reportDay(r.createdAt),type:r.type,itemId:r.itemId,score:r.score,max:r.max,level:['low','mid','high'].includes(r.level)?r.level:''}))};
+}
+function cleanActual(d){
+  if(!d||d.schema!=='coded-actual-v1'||!Array.isArray(d.users)||!Array.isArray(d.events))return null;
+  const users=d.users.filter(u=>/^P-[A-F0-9]{16}$/.test(u.code)&&REPORT_ROLES.includes(u.role)).map(u=>({code:u.code,role:u.role,createdAt:Number.isFinite(u.createdAt)?u.createdAt:null,modules:Number.isFinite(u.modules)?u.modules:0}));
+  const codes=new Set(users.map(u=>u.code));
+  return {publishedAt:Number.isFinite(d.publishedAt)?d.publishedAt:null,users,events:d.events.filter(e=>codes.has(e.code)&&knownReportItem(e.itemId)&&['survey','training','activity'].includes(e.type)&&Number.isFinite(e.score)&&Number.isFinite(e.max)&&e.max>0&&e.score>=0&&e.score<=e.max).map(e=>({code:e.code,createdAt:Number.isFinite(e.createdAt)?e.createdAt:null,type:e.type,itemId:e.itemId,score:e.score,max:e.max,level:['low','mid','high'].includes(e.level)?e.level:''}))};
+}
+async function sharedReport(box,mode){
+  const uid=state.user.uid,admin=hasSuperAccess(state.user),alive=()=>box.isConnected&&hasAdminAccess(state.user)&&state.user.uid===uid;
+  let real,synthetic;
+  try{
+    const [r,d]=await Promise.all([admin?makeRealReport():DB.loadActualReport(),DB.loadSynthetic()]);
+    if(!alive())return;
+    real=cleanActual(r);
+    synthetic=d?demoValidate(d):null;
+  }catch(e){if(alive())box.textContent=errText(e);return;}
+  const data=[{key:'real',name:SOURCE_NAMES.real,d:real},{key:'synthetic',name:SOURCE_NAMES.synthetic,d:synthetic}];
+  let period={...sharedPeriod},q='',role='',source='',chosen='';
+  box.innerHTML=reportControls().replace('Нақты деректердің кезеңі','Есеп кезеңі').replace('Бастапқы деректер өзгермейді.','Дерек көздері бөлек есептеледі.')+
+  '<div class="row noprint"><button id="sharedExport" class="btn ghost small">CSV</button><button id="sharedPrint" class="btn ghost small">Басып шығару</button>'+ (admin?'<button id="publishActual" class="btn small">Нақты есепті бақылаушыға жариялау</button>':'')+'</div><div id="sharedStatus" aria-live="polite"></div><div id="sharedBody"></div>';
+  const form=box.querySelector('#reportForm'),body=box.querySelector('#sharedBody'),status=box.querySelector('#sharedStatus');
+  form.elements.from.value=period.from;form.elements.to.value=period.to;
+  function subsets(){return data.map(g=>({...g,users:g.d?.users||[],rows:(g.d?.events||[]).filter(e=>inPeriod(e,period.from,period.to))}));}
+  const cells=(values)=>values.map(v=>'<td>'+esc(v)+'</td>').join('');
+  const table=(headers,rows)=>'<div class="tablewrap"><table><thead><tr>'+headers.map(h=>'<th>'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+cells(r)+'</tr>').join('')+'</tbody></table></div>';
+  function draw(){
+    const groups=subsets();
+    let html='<h2>'+ (mode==='profiles'?'Қатысушылардың кодталған есебі':'Жалпы статистика')+'</h2><p>Кезең: <b>'+esc(period.from||'Барлығы')+' — '+esc(period.to||'Барлығы')+'</b></p><p><b>Дерек көзі:</b> нақты деректер және синтетикалық үлгі бөлек көрсетіледі. Синтетикалық жазбалар нақты зерттеу нәтижелері немесе кіру журналдары емес.</p><p class="muted">'+(real?(admin?'Нақты деректер: ағымдағы есеп.':'Нақты есеп жарияланған күн: '+fmtDate(real.publishedAt)):'Нақты есеп әлі жарияланбаған.')+'</p>';
+    if(mode==='stats'){
+      html+=table(['Көрсеткіш',...groups.map(g=>g.name)],[
+        ['Профильдер (барлығы)',...groups.map(g=>g.d?g.users.length:'—')],
+        ['Кезеңде тіркелгендер',...groups.map(g=>g.d?g.users.filter(u=>inPeriod(u,period.from,period.to)).length:'—')],
+        ['Белсенді қатысушылар',...groups.map(g=>g.d?new Set(g.rows.map(e=>e.code)).size:'—')],
+        ['Әрекеттер',...groups.map(g=>g.d?g.rows.length:'—')],
+        ['Курсты аяқтағандар',...groups.map(g=>g.d?new Set(g.rows.filter(e=>e.type==='training').map(e=>e.code)).size:'—')],
+        ...REPORT_ROLES.map(r=>[ROLES[r].name+' (барлығы)',...groups.map(g=>g.d?g.users.filter(u=>u.role===r).length:'—')])
+      ]);
+      const months=new Map();
+      for(const g of groups)for(const e of g.rows){const m=dayKey(e.createdAt).slice(0,7)||'Күні белгісіз';if(!months.has(m))months.set(m,{real:0,synthetic:0});months.get(m)[g.key]++;}
+      html+='<h2>Айлар бойынша белсенділік</h2>'+table(['Ай','Нақты','Синтетикалық'],[...months].sort(([a],[b])=>a.localeCompare(b)).map(([m,v])=>[m,real?v.real:'—',synthetic?v.synthetic:'—']));
+      const tasks=[];
+      for(const g of groups){const counts=new Map();for(const e of g.rows){const k=e.type+'|'+e.itemId+'|'+(e.moduleId||'');if(!counts.has(k))counts.set(k,{e,n:0,s:0,m:0,c:new Set()});const t=counts.get(k);t.n++;t.c.add(e.code);if(e.max){t.s+=e.score/e.max;t.m++;}}for(const t of counts.values())tasks.push([g.name,REPORT_TYPES[t.e.type],g.key==='synthetic'?demoItem(t.e):itemTitle(t.e.itemId),t.c.size,t.n,t.m?Math.round(t.s/t.m*100)+'%':'—']);}
+      html+='<h2>Тапсырмалар бойынша</h2>'+table(['Дерек көзі','Түрі','Тапсырма','Қатысушылар','Әрекеттер','Орташа балл'],tasks);
+      body.innerHTML=html;return;
+    }
+    const entries=groups.flatMap(g=>g.users.map(u=>({...u,source:g.key,events:g.rows.filter(r=>r.code===u.code)}))).filter(u=>(!source||u.source===source)&&(!role||u.role===role)&&(!q||u.code.toLowerCase().includes(q.toLowerCase())));
+    html+='<div class="row noprint"><input id="profileQ" type="text" placeholder="Қатысушы коды" style="max-width:260px" value="'+esc(q)+'"><select id="profileRole"><option value="">Барлық рөлдер</option>'+REPORT_ROLES.map(r=>'<option value="'+r+'" '+(r===role?'selected':'')+'>'+ROLES[r].name+'</option>').join('')+'</select><select id="profileSource"><option value="">Барлық дерек көздері</option>'+Object.entries(SOURCE_NAMES).map(([k,n])=>'<option value="'+k+'" '+(source===k?'selected':'')+'>'+n+'</option>').join('')+'</select><button id="profileFilter" class="btn small">Іздеу</button></div><p>Профильдер: '+entries.length+'</p>';
+    if(chosen){const u=entries.find(x=>x.code===chosen);if(u)html+='<h3>'+esc(u.code)+' · '+SOURCE_NAMES[u.source]+'</h3>'+table(['Күні','Дерек көзі','Түрі','Тапсырма','Балл'],u.events.sort(dateSort).map(e=>[fmtDate(e.createdAt),SOURCE_NAMES[u.source],REPORT_TYPES[e.type],u.source==='synthetic'?demoItem(e):itemTitle(e.itemId),e.max?e.score+'/'+e.max:'—']));}
+    html+='<div class="tablewrap"><table><thead><tr><th>Дерек көзі</th><th>Код</th><th>Рөл</th><th>Тіркелген күні</th><th>Кезеңдегі әрекеттер</th><th>Курс аяқталды</th></tr></thead><tbody>'+entries.map(u=>'<tr><td>'+SOURCE_NAMES[u.source]+'</td><td><button class="btn ghost small" data-profile="'+esc(u.code)+'">'+esc(u.code)+'</button></td>'+cells([ROLES[u.role].name,fmtDate(u.createdAt),u.events.length,u.events.some(e=>e.type==='training')?'Иә':'—'])+'</tr>').join('')+'</tbody></table></div>';
+    body.innerHTML=html;body.querySelector('#profileFilter').onclick=()=>{q=body.querySelector('#profileQ').value;role=body.querySelector('#profileRole').value;source=body.querySelector('#profileSource').value;chosen='';draw();};
+    body.querySelectorAll('[data-profile]').forEach(b=>b.onclick=()=>{chosen=b.dataset.profile;draw();});
+  }
+  form.onsubmit=e=>{e.preventDefault();const from=form.elements.from.value,to=form.elements.to.value;if((from&&!validDay(from))||(to&&!validDay(to))||(from&&to&&from>to)){status.textContent='Күндерді дұрыс таңдаңыз.';return;}period=sharedPeriod={from,to};chosen='';status.textContent='';draw();};
+  box.querySelector('#reportClear').onclick=()=>{period=sharedPeriod={from:'',to:''};form.elements.from.value='';form.elements.to.value='';chosen='';draw();};
+  box.querySelector('#sharedPrint').onclick=()=>window.print();
+  box.querySelector('#sharedExport').onclick=()=>csvDownload('source_labeled_report.csv',['Дерек көзі','Код','Күні','Рөл','Әрекет','Тапсырма','Балл','Макс'],subsets().flatMap(g=>{const m=new Map(g.users.map(u=>[u.code,u.role]));return g.rows.map(e=>[g.name,e.code,fmtDate(e.createdAt),ROLES[m.get(e.code)]?.name||'',REPORT_TYPES[e.type],g.key==='synthetic'?demoItem(e):itemTitle(e.itemId),e.score??'',e.max??'']);}));
+  if(admin)box.querySelector('#publishActual').onclick=async()=>{const b=box.querySelector('#publishActual');b.disabled=true;try{if(!alive())return;const d=await makeRealReport();if(!alive())return;await DB.saveActualReport(d);if(alive())status.textContent='Кодталған нақты есеп жарияланды.';}catch(e){if(alive())status.textContent=errText(e);}finally{b.disabled=false;}};
+  draw();
 }
 
+async function viewAdmin(tab){
+  if (!hasAdminAccess(state.user)) return go("dash");
+  const superAdmin=hasSuperAccess(state.user),tabs=ADMIN_TABS.filter(([k])=>superAdmin||["stats","profiles"].includes(k));
+  tab=tabs.some(([k])=>k===tab)?tab:"stats";
+  const uid=state.user.uid;
+  $app.innerHTML=`<div class="row space"><div><h2>Әкімші панелі</h2><p class="muted">${superAdmin?"Толық әкімшілік қолжетімділік":"Бақылаушы · тек оқу"}</p></div></div><div class="tabs">${tabs.map(([k,n])=>`<button class="${k===tab?"on":""}" data-go="admin" data-arg="${k}">${n}</button>`).join("")}</div><div id="adm"><div class="loader">Жүктелуде...</div></div>`;
+  const box=document.getElementById("adm");
+  if(tab==="stats"||tab==="profiles")return sharedReport(box,tab);
+  if(!superAdmin)return;
+  if(tab==="content")return adminContent(box);
+  if(tab==="synthetic")return adminSynthetic(box,false);
+  try{const users=await DB.allUsers();const codes=await participantCodes(users);if(box.isConnected&&hasSuperAccess(state.user)&&state.user.uid===uid)adminUsers(box,users,codes);}catch(e){if(box.isConnected)box.textContent=errText(e);}
+}
+ 
 function adminStats(box, users, results){
   const byRole = {student:0,parent:0,teacher:0};
   users.forEach(u=>{ if(byRole[u.role]!==undefined) byRole[u.role]++; });
@@ -1418,6 +1508,7 @@ function adminContent(box){
 try{ applyContent(await DB.loadContent()); }catch(e){ console.warn("content", e); }
 DB.onAuth(async u=>{
   reportPeriod={from:"",to:""};
+  sharedPeriod={from:"",to:""};
   demoPeriod={from:"2023-01-01",to:"2025-12-31"};
   state.user = u; state.profile = null;
   if (u){
@@ -1427,6 +1518,7 @@ DB.onAuth(async u=>{
       await new Promise(r=>setTimeout(r,1200));
       try{ state.profile = await DB.getProfile(u.uid); }catch(e){}
     }
+    if (!state.profile && isAdminEmail(u.email)) state.profile={name:"Әкімші",role:"admin",progress:{}};
     if (hasAdminAccess(u)) state.profile = {...(state.profile||{}), name: state.profile?.name || "Әкімші", role:"admin", progress: state.profile?.progress||{}};
     else if (state.profile?.role==="admin") state.profile = {...state.profile,role:"student"};
   }
